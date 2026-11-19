@@ -33,7 +33,11 @@ const int PageSize = SectorSize; 	// set the page size equal to
 					// the disk sector size, for
 					// simplicity
 
+#ifdef VM
+const int NumPhysPages = 32;		// memoria virtual: pocos marcos, el resto va al swap
+#else
 const int NumPhysPages = 128;
+#endif
 const int MemorySize = NumPhysPages * PageSize;
 const int TLBSize = 4;			// if there is a TLB, make it small
 
@@ -156,6 +160,13 @@ class Machine {
 // are in terms of these data structures.
 
 	BitMap *mapaMemoria;	// marcos de memoria fisica libres y ocupados
+	#ifdef VM
+    // registros para lru: cada acceso a memoria guarda el valor del contador
+    // en el marco y en la entrada de la tlb que se usaron
+    unsigned long contadorAccesos;
+    unsigned long usoMarco[ NumPhysPages ];
+    unsigned long usoTLB[ TLBSize ];
+	#endif
     char *mainMemory;		// physical memory to store user program,
 				// code and data, while executing
     int registers[NumTotalRegs]; // CPU registers, for executing user programs

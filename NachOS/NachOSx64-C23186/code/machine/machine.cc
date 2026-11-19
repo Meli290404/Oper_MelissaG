@@ -62,6 +62,13 @@ Machine::Machine(bool debug)
     for (i = 0; i < MemorySize; i++)
       	mainMemory[i] = 0;
     mapaMemoria = new BitMap( NumPhysPages );	// todos los marcos empiezan libres
+    #ifdef VM
+    contadorAccesos = 0;
+    for (i = 0; i < NumPhysPages; i++)
+	usoMarco[i] = 0;
+    for (i = 0; i < TLBSize; i++)
+	usoTLB[i] = 0;
+    #endif
 #ifdef USE_TLB
     tlb = new TranslationEntry[TLBSize];
     for (i = 0; i < TLBSize; i++)
