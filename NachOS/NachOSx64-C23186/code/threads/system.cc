@@ -28,6 +28,13 @@ const long long DEFAULT_TIME_SLICE = 50000;
 FileSystem  *fileSystem;
 #endif
 
+#ifdef VM
+OpenFile * archivoSwap;
+BitMap * mapaSwap;
+int maximaPosicionSwap;
+TranslationEntry * tablaInvertida[ NumPhysPages ];
+#endif
+
 #ifdef FILESYS
 SynchDisk   *synchDisk;
 #endif
@@ -188,6 +195,18 @@ Initialize(int argc, char **argv)
     fileSystem = new FileSystem(format);
 #endif
 
+#ifdef VM
+    // crear el archivo de swap con espacio para todas sus paginas
+    fileSystem->Create( "SWAP", PAGINAS_SWAP * PageSize );
+    archivoSwap = fileSystem->Open( "SWAP" );
+    ASSERT( archivoSwap != NULL );
+    mapaSwap = new BitMap( PAGINAS_SWAP );
+    maximaPosicionSwap = -1;
+    for ( int marco = 0; marco < NumPhysPages; marco++ ) {
+        tablaInvertida[ marco ] = NULL;
+    }
+#endif
+
 #ifdef NETWORK
     postOffice = new PostOffice(netname, rely, 10);
 #endif
@@ -215,6 +234,20 @@ Cleanup()
     // por eso hay que borralo antes que machine
     delete currentThread->space;
     currentThread->space = NULL;
+
+#ifdef VM
+    printf( "Page-Faults: %d (movimientos de pagina)\n", stats->numPageFaults );
+    printf( "PageFaultException: %d (interrupciones capturadas, algunas paginas ya estaban en memoria)\n", stats->numPageFaultExceptions );
+    printf( "Lecturas del SWAP: %d (paginas que fueron sacadas del SWAP)\n", stats->numDiskReads );
+    printf( "Escrituras al SWAP: %d (paginas que fueron enviadas al SWAP)\n", stats->numDiskWrites );
+    printf( "Maxima posicion ocupada en el SWAP: %d\n", maximaPosicionSwap );
+
+    // el swap solo sirve mientras nachos corre
+    delete archivoSwap;
+    delete mapaSwap;
+    fileSystem->Remove( "SWAP" );
+#endif
+
     delete machine;
 #endif
 
