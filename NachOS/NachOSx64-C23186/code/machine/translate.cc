@@ -248,6 +248,13 @@ Machine::Translate(int virtAddr, int* physAddr, int size, bool writing)
     entry->use = true;		// set the use, dirty bits
     if (writing)
 	entry->dirty = true;
+#ifdef VM
+    // lru por registros: el marco y la entrada de la tlb usados reciben el valor del contador
+    contadorAccesos++;
+    usoMarco[ pageFrame ] = contadorAccesos;
+    if (tlb != NULL)
+	usoTLB[ i ] = contadorAccesos;
+#endif
     *physAddr = pageFrame * PageSize + offset;
     ASSERT((*physAddr >= 0) && ((*physAddr + size) <= MemorySize));
     DEBUG('a', "phys addr = 0x%x\n", *physAddr);
