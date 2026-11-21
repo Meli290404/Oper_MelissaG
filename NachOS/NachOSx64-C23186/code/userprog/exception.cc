@@ -54,6 +54,29 @@ void returnFromSystemCall() {
 }
 
 /*
+ *  leen y escriben un byte de la memoria de nachos
+ *  con memoria virtual readmem y writemem devuelven falso si la pagina no estaba en la tlb,
+ *  la falta de pagina ya se atendio y hay que volver a intentar
+ */
+void leerMemoria( int direccion, int tamano, int * valor ) {
+#ifdef VM
+   while ( ! machine->ReadMem( direccion, tamano, valor ) ) {
+   }
+#else
+   machine->ReadMem( direccion, tamano, valor );
+#endif
+}
+
+void escribirMemoria( int direccion, int tamano, int valor ) {
+#ifdef VM
+   while ( ! machine->WriteMem( direccion, tamano, valor ) ) {
+   }
+#else
+   machine->WriteMem( direccion, tamano, valor );
+#endif
+}
+
+/*
  *  copiar un string terminado en cero de la memoria de nachos a un buffer de linux
  */
 void leerCadena( int direccion, char * destino, int maximo ) {
@@ -61,7 +84,7 @@ void leerCadena( int direccion, char * destino, int maximo ) {
    int i = 0;
 
    do {
-      machine->ReadMem( direccion + i, 1, &caracter );
+      leerMemoria( direccion + i, 1, &caracter );
       destino[ i ] = (char) caracter;
       i++;
    } while ( caracter != 0 && i < maximo );
@@ -132,6 +155,9 @@ void NachOS_Exit() {		// System call 1
    int status = machine->ReadRegister( 4 );
 
    DEBUG( 'a', "Exit con estado %d\n", status );
+#ifdef VM
+   printf( "Valor de retorno: %d\n", status );
+#endif
 
    // si es el ultimo hilo del proceso cierra los archivos y borra la tabla
    if ( currentThread->tablaArchivos->delThread() == 0 ) {
@@ -183,13 +209,15 @@ void NachOS_Exec() {		// System call 2
       return;
    }
 
-   // revisar que el programa quepa en los marcos libres
+#ifndef VM
+   // revisar que el programa quepa en los marcos libres, con memoria virtual no hace falta
    if ( AddrSpace::paginasNecesarias( ejecutable ) > (unsigned int) machine->mapaMemoria->NumClear() ) {
       DEBUG( 'u', "exec: no hay memoria para %s\n", nombre );
       delete ejecutable;
       machine->WriteRegister( 2, -1 );
       return;
    }
+#endif
 
    id = nuevoProceso();
    if ( id == -1 ) {			// tabla de procesos llena
@@ -205,7 +233,9 @@ void NachOS_Exec() {		// System call 2
 
    // proceso nuevo: memoria propia y tabla de archivos propia
    hilo->space = new AddrSpace( ejecutable );
-   delete ejecutable;
+#ifndef VM
+   delete ejecutable;		// con memoria virtual el addrspace lo usa para cargar paginas
+#endif
    hilo->tablaArchivos = new NachosOpenFilesTable();
    hilo->tablaArchivos->addThread();
    hilo->idProceso = id;
@@ -297,7 +327,7 @@ void NachOS_Write() {		// System call 7
 
    // Copiar el buffer de la memoria de NachOS a la memoria de Linux, byte por byte
    for ( int i = 0; i < tamano; i++ ) {
-      machine->ReadMem( direccion + i, 1, &caracter );
+      leerMemoria( direccion + i, 1, &caracter );
       buffer[ i ] = (char) caracter;
    }
    buffer[ tamano ] = 0;
@@ -362,7 +392,7 @@ void NachOS_Read() {		// System call 6
 
    // copiar lo leido de la memoria de linux a la memoria de nachos, byte por byte
    for ( int i = 0; i < leidos; i++ ) {
-      machine->WriteMem( direccion + i, 1, buffer[ i ] );
+      escribirMemoria( direccion + i, 1, buffer[ i ] );
    }
 
    machine->WriteRegister( 2, leidos );
@@ -416,11 +446,15 @@ void NachosForkThread( void * p ) {
  */
 void NachOS_Fork() {		// System call 9
    long funcion = machine->ReadRegister( 4 );	// direccion de la funcion en la memoria de nachos
+
+#ifndef VM
    // revisar que haya marcos libres para la pila del hijo
    if ( currentThread->space->paginasDePila() > (unsigned int) machine->mapaMemoria->NumClear() ) {
       DEBUG( 'u', "fork: no hay memoria para la pila de otro hilo\n" );
       return;
    }
+#endif
+
    char * nombre = new char[ 32 ];
 
    // el destructor de thread libera el nombre, por eso se pide con new
@@ -872,7 +906,7 @@ void NachOS_MsgRcv() {		// System call 52
 
    // copiar el mensaje de la memoria de linux a la memoria de nachos
    for ( int i = 0; i < recibidos; i++ ) {
-      machine->WriteMem( direccion + i, 1, mensaje.texto[ i ] );
+      escribirMemoria( direccion + i, 1, mensaje.texto[ i ] );
    }
 
    DEBUG( 'u', "msgrcv buzon %d -> %d bytes\n", id, recibidos );
@@ -897,7 +931,7 @@ void NachOS_MsgSnd() {		// System call 53
 
    // copiar el mensaje de la memoria de nachos a la memoria de linux
    for ( int i = 0; i < tamano; i++ ) {
-      machine->ReadMem( direccion + i, 1, &caracter );
+      leerMemoria( direccion + i, 1, &caracter );
       mensaje.texto[ i ] = (char) caracter;
    }
 
@@ -935,6 +969,12 @@ void
 ExceptionHandler(ExceptionType which)
 {
     int type = machine->ReadRegister(2) - SC_User;
+#ifdef VM
+    // los programas .lab del profesor se compilaron sin sumar sc_user al numero del llamado
+    if ( which == SyscallException && type < 0 ) {
+       type = machine->ReadRegister(2);
+    }
+#endif
 
     switch ( which ) {
 
@@ -1061,6 +1101,17 @@ ExceptionHandler(ExceptionType which)
           break;
 
        case PageFaultException: {
+#ifdef VM
+          // badvaddrreg tiene la direccion que el programa no pudo traducir
+          stats->numPageFaultExceptions++;
+          if ( ! currentThread->space->atenderFallo( machine->ReadRegister( BadVAddrReg ) ) ) {
+             machine->WriteRegister( 4, -1 );	// la direccion no es del programa, se termina con -1
+             NachOS_Exit();
+          }
+#else
+          printf( "Page Fault exception (%d)\n", which );
+          ASSERT( false );
+#endif
           break;
        }
 
