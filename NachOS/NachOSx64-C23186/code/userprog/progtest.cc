@@ -46,7 +46,9 @@ StartProcess(const char *filename)
     //    machine->mapaMemoria->Clear( ocupados[ k ] );
     //}
 
+#ifndef VM
     delete executable;			// close file
+#endif
 
     // el primer hilo del proceso crea su tabla de archivos abiertos
     currentThread->tablaArchivos = new NachosOpenFilesTable();
