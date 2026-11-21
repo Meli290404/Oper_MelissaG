@@ -81,11 +81,34 @@ AddrSpace::AddrSpace(OpenFile *executable)
     usuarios = new int;
     *usuarios = 1;			// este hilo usa el codigo y los datos
 
-    // revisar que haya suficientes marcos libres para todo el programa
-    ASSERT( numPages <= (unsigned int) machine->mapaMemoria->NumClear() );
-
     DEBUG('a', "Initializing address space, num pages %d, size %d\n", 
 					numPages, size);
+
+#ifdef VM
+    // memoria virtual: no se carga ninguna pagina, todas empiezan invalidas
+    // y se traen a memoria cuando el programa las usa por primera vez
+    ejecutable = executable;
+    codigoInicio = noffH.code.virtualAddr;
+    codigoTamano = noffH.code.size;
+    codigoArchivo = noffH.code.inFileAddr;
+    datosInicio = noffH.initData.virtualAddr;
+    datosTamano = noffH.initData.size;
+    datosArchivo = noffH.initData.inFileAddr;
+
+    this->pageTable = new TranslationEntry[numPages];
+    tablaCompartida = pageTable;
+    for (i = 0; i < numPages; i++) {
+	pageTable[i].virtualPage = i;
+	pageTable[i].physicalPage = -1;
+	pageTable[i].valid = false;		// todavia no esta en memoria
+	pageTable[i].use = false;
+	pageTable[i].dirty = false;
+	pageTable[i].readOnly = false;
+	pageTable[i].posicionSwap = -1;		// todavia no tiene copia en el swap
+    }
+#else
+    // revisar que haya suficientes marcos libres para todo el programa
+    ASSERT( numPages <= (unsigned int) machine->mapaMemoria->NumClear() );
 
     // tabla de paginas: cada pagina virtual recibe un marco libre del bitmap
     this->pageTable = new TranslationEntry[numPages];
@@ -114,7 +137,7 @@ AddrSpace::AddrSpace(OpenFile *executable)
 			noffH.initData.virtualAddr, noffH.initData.size);
         cargarSegmento( executable, noffH.initData.virtualAddr, noffH.initData.size, noffH.initData.inFileAddr );
     }
-
+#endif
 }
 
 //----------------------------------------------------------------------
@@ -123,7 +146,7 @@ AddrSpace::AddrSpace(OpenFile *executable)
 //	porque las paginas virtuales seguidas pueden estar en marcos separados
 //----------------------------------------------------------------------
 
-void AddrSpace::cargarSegmento( OpenFile * ejecutable, int direccionVirtual, int tamano, int posicionArchivo )
+void AddrSpace::cargarSegmento( OpenFile * archivo, int direccionVirtual, int tamano, int posicionArchivo )
 {
     while ( tamano > 0 ) {
         int pagina = direccionVirtual / PageSize;
@@ -135,7 +158,7 @@ void AddrSpace::cargarSegmento( OpenFile * ejecutable, int direccionVirtual, int
         }
 
         int direccionFisica = pageTable[ pagina ].physicalPage * PageSize + desplazamiento;
-        ejecutable->ReadAt( &machine->mainMemory[ direccionFisica ], cantidad, posicionArchivo );
+        archivo->ReadAt( &machine->mainMemory[ direccionFisica ], cantidad, posicionArchivo );
 
         direccionVirtual += cantidad;
         posicionArchivo += cantidad;
@@ -154,7 +177,6 @@ AddrSpace::AddrSpace( AddrSpace * padre )
 {
     numPages = padre->numPages;
     paginasPila = padre->paginasPila;
-    unsigned int paginasCompartidas = numPages - paginasPila;
 
     // revisar que haya marcos libres para la pila del hijo
     ASSERT( paginasPila <= (unsigned int) machine->mapaMemoria->NumClear() );
@@ -164,6 +186,34 @@ AddrSpace::AddrSpace( AddrSpace * padre )
     (*usuarios)++;
 
     pageTable = new TranslationEntry[ numPages ];
+
+#ifdef VM
+    // el hijo usa las mismas entradas de codigo y datos que el padre,
+    // asi cuando uno carga una pagina el otro tambien la ve en memoria
+    tablaCompartida = padre->tablaCompartida;
+    ejecutable = padre->ejecutable;
+    codigoInicio = padre->codigoInicio;
+    codigoTamano = padre->codigoTamano;
+    codigoArchivo = padre->codigoArchivo;
+    datosInicio = padre->datosInicio;
+    datosTamano = padre->datosTamano;
+    datosArchivo = padre->datosArchivo;
+
+    // pila propia, tambien empieza fuera de memoria
+    for ( unsigned int i = 0; i < numPages; i++ ) {
+        pageTable[i].virtualPage = i;
+        pageTable[i].physicalPage = -1;
+        pageTable[i].valid = false;
+        pageTable[i].use = false;
+        pageTable[i].dirty = false;
+        pageTable[i].readOnly = false;
+        pageTable[i].posicionSwap = -1;
+    }
+#else
+    unsigned int paginasCompartidas = numPages - paginasPila;
+    
+    // revisar que haya marcos libres para la pila del hijo
+    ASSERT( paginasPila <= (unsigned int) machine->mapaMemoria->NumClear() );
 
     // codigo y datos: mismos marcos que el padre
     for ( unsigned int i = 0; i < paginasCompartidas; i++ ) {
@@ -182,6 +232,7 @@ AddrSpace::AddrSpace( AddrSpace * padre )
         bzero( &machine->mainMemory[ pageTable[i].physicalPage * PageSize ], PageSize );
         DEBUG( 'v', "hijo: pagina virtual %d -> marco %d de pila\n", i, pageTable[i].physicalPage );
     }
+#endif
 }
 
 //----------------------------------------------------------------------
@@ -213,6 +264,29 @@ AddrSpace::~AddrSpace()
 {
    unsigned int paginasCompartidas = numPages - paginasPila;
 
+#ifdef VM
+   // la pila es solo de este hilo
+   for ( unsigned int i = paginasCompartidas; i < numPages; i++ ) {
+      liberarPagina( entrada( i ) );
+   }
+
+   // el codigo, los datos y el ejecutable se liberan cuando ya ningun hilo los usa
+   (*usuarios)--;
+   if ( *usuarios == 0 ) {
+      for ( unsigned int i = 0; i < paginasCompartidas; i++ ) {
+         liberarPagina( &tablaCompartida[ i ] );
+      }
+      delete usuarios;
+      delete ejecutable;
+      if ( tablaCompartida != pageTable ) {
+         delete [] tablaCompartida;
+      }
+      delete [] pageTable;
+   } else if ( tablaCompartida != pageTable ) {
+      delete [] pageTable;	// la tabla del primer hilo se queda mientras sus hijos la usen
+   }
+#else
+
    // la pila es solo de este hilo, sus marcos siempre se devuelven
    for ( unsigned int i = paginasCompartidas; i < numPages; i++ ) {
       machine->mapaMemoria->Clear( pageTable[i].physicalPage );
@@ -228,6 +302,7 @@ AddrSpace::~AddrSpace()
    }
 
    delete [] this->pageTable;
+#endif
 }
 
 //----------------------------------------------------------------------
@@ -271,7 +346,22 @@ AddrSpace::InitRegisters()
 //----------------------------------------------------------------------
 
 void AddrSpace::SaveState() 
-{}
+{
+#ifdef USE_TLB
+    // la tlb tiene los bits use y dirty mas recientes, se copian a la tabla de paginas
+    // y se invalida porque el proximo hilo puede ser de otro proceso
+    for ( int i = 0; i < TLBSize; i++ ) {
+        if ( machine->tlb[ i ].valid ) {
+            TranslationEntry * pagina = entrada( machine->tlb[ i ].virtualPage );
+            if ( pagina->valid && pagina->physicalPage == machine->tlb[ i ].physicalPage ) {
+                pagina->dirty = pagina->dirty || machine->tlb[ i ].dirty;
+                pagina->use = pagina->use || machine->tlb[ i ].use;
+            }
+            machine->tlb[ i ].valid = false;
+        }
+    }
+#endif
+}
 
 //----------------------------------------------------------------------
 // AddrSpace::RestoreState
@@ -283,6 +373,240 @@ void AddrSpace::SaveState()
 
 void AddrSpace::RestoreState() 
 {
+#ifdef USE_TLB
+    // con tlb la maquina no usa la tabla de paginas, la tlb empieza vacia
+    // y se llena con las faltas de pagina de este hilo
+    machine->pageTable = NULL;
+    for ( int i = 0; i < TLBSize; i++ ) {
+        machine->tlb[ i ].valid = false;
+    }
+#else
     machine->pageTable = pageTable;
     machine->pageTableSize = numPages;
+#endif
 }
+
+
+#ifdef VM
+//----------------------------------------------------------------------
+// AddrSpace::entrada
+// 	las paginas de codigo y datos estan en la tabla compartida con los hilos de fork,
+//	las de la pila en la tabla propia del hilo
+//----------------------------------------------------------------------
+
+TranslationEntry * AddrSpace::entrada( unsigned int pagina )
+{
+    if ( pagina < numPages - paginasPila ) {
+        return &tablaCompartida[ pagina ];
+    }
+    return &pageTable[ pagina ];
+}
+
+//----------------------------------------------------------------------
+// AddrSpace::atenderFallo
+// 	se llama con una pagefaultexception, la pagina puede no estar en memoria
+//	o estar en memoria y solo faltar en la tlb
+//----------------------------------------------------------------------
+
+bool AddrSpace::atenderFallo( int direccion )
+{
+    unsigned int numero = (unsigned int) direccion / PageSize;
+
+    // la direccion no pertenece al programa
+    if ( numero >= numPages ) {
+        printf( "Error: %s uso la direccion %d, fuera de sus %d paginas\n",
+                currentThread->getName(), direccion, numPages );
+        return false;
+    }
+
+    // sin interrupciones nadie mas cambia la memoria, el swap o la tlb mientras tanto
+    IntStatus anterior = interrupt->SetLevel( IntOff );
+
+    TranslationEntry * pagina = entrada( numero );
+    if ( ! pagina->valid ) {		// la pagina no esta en memoria
+        cargarPagina( pagina );
+    }
+    actualizarTLB( pagina );
+
+    interrupt->SetLevel( anterior );
+    return true;
+}
+
+//----------------------------------------------------------------------
+// AddrSpace::cargarPagina
+// 	busca un marco libre o saca a una victima, y trae la pagina:
+//	del swap si tiene una copia ahi, si no del ejecutable, o en ceros
+//	para datos no inicializados y pila
+//----------------------------------------------------------------------
+
+void AddrSpace::cargarPagina( TranslationEntry * pagina )
+{
+    stats->numPageFaults++;
+
+    int marco = machine->mapaMemoria->Find();
+    if ( marco == -1 ) {		// la memoria esta llena
+        marco = liberarMarco();
+    }
+
+    char * destino = &machine->mainMemory[ marco * PageSize ];
+    if ( pagina->posicionSwap != -1 ) {
+        archivoSwap->ReadAt( destino, PageSize, pagina->posicionSwap * PageSize );
+        stats->numDiskReads++;
+        DEBUG( 'v', "pagina %d sale del swap %d al marco %d\n", pagina->virtualPage, pagina->posicionSwap, marco );
+    } else {
+        bzero( destino, PageSize );
+        copiarDelEjecutable( pagina->virtualPage, destino );
+        DEBUG( 'v', "pagina %d sale del ejecutable al marco %d\n", pagina->virtualPage, marco );
+    }
+
+    pagina->physicalPage = marco;
+    pagina->valid = true;
+    pagina->use = false;
+    pagina->dirty = false;		// la copia del swap o del ejecutable esta al dia
+
+    tablaInvertida[ marco ] = pagina;
+    machine->contadorAccesos++;
+    machine->usoMarco[ marco ] = machine->contadorAccesos;
+}
+
+//----------------------------------------------------------------------
+// AddrSpace::copiarDelEjecutable
+// 	una pagina puede tener codigo, datos inicializados, ambos o ninguno,
+//	se copia solo la parte de cada segmento que cae dentro de la pagina
+//----------------------------------------------------------------------
+
+void AddrSpace::copiarDelEjecutable( int pagina, char * destino )
+{
+    int inicioPagina = pagina * PageSize;
+    int finPagina = inicioPagina + PageSize;
+    int inicios[ 2 ] = { codigoInicio, datosInicio };
+    int tamanos[ 2 ] = { codigoTamano, datosTamano };
+    int archivo[ 2 ] = { codigoArchivo, datosArchivo };
+
+    for ( int s = 0; s < 2; s++ ) {
+        int inicio = inicios[ s ] > inicioPagina ? inicios[ s ] : inicioPagina;
+        int fin = inicios[ s ] + tamanos[ s ] < finPagina ? inicios[ s ] + tamanos[ s ] : finPagina;
+
+        if ( tamanos[ s ] > 0 && inicio < fin ) {
+            ejecutable->ReadAt( destino + ( inicio - inicioPagina ), fin - inicio,
+                                archivo[ s ] + ( inicio - inicios[ s ] ) );
+        }
+    }
+}
+
+//----------------------------------------------------------------------
+// AddrSpace::liberarMarco
+// 	la victima es el marco usado hace mas tiempo, lru por registros,
+//	si esta sucia se guarda en el swap, si esta limpia su copia en el swap
+//	o en el ejecutable sigue sirviendo
+//----------------------------------------------------------------------
+
+int AddrSpace::liberarMarco()
+{
+    int victima = 0;
+
+    for ( int marco = 1; marco < NumPhysPages; marco++ ) {
+        if ( machine->usoMarco[ marco ] < machine->usoMarco[ victima ] ) {
+            victima = marco;
+        }
+    }
+
+    TranslationEntry * pagina = tablaInvertida[ victima ];
+    ASSERT( pagina != NULL );
+
+    // si la pagina esta en la tlb, ahi esta su bit dirty mas reciente
+    for ( int i = 0; i < TLBSize; i++ ) {
+        if ( machine->tlb[ i ].valid && machine->tlb[ i ].physicalPage == victima ) {
+            pagina->dirty = pagina->dirty || machine->tlb[ i ].dirty;
+            machine->tlb[ i ].valid = false;
+        }
+    }
+
+    if ( pagina->dirty ) {
+        if ( pagina->posicionSwap == -1 ) {	// primera vez que va al swap
+            pagina->posicionSwap = mapaSwap->Find();
+            if ( pagina->posicionSwap == -1 ) {
+                printf( "Error: el swap de %d paginas esta lleno\n", PAGINAS_SWAP );
+                ASSERT( false );
+            }
+            if ( pagina->posicionSwap > maximaPosicionSwap ) {
+                maximaPosicionSwap = pagina->posicionSwap;
+            }
+        }
+        archivoSwap->WriteAt( &machine->mainMemory[ victima * PageSize ], PageSize, pagina->posicionSwap * PageSize );
+        stats->numDiskWrites++;
+        DEBUG( 'v', "pagina %d del marco %d va al swap %d\n", pagina->virtualPage, victima, pagina->posicionSwap );
+    }
+
+    // la victima queda fuera de memoria en la tabla de paginas de su proceso
+    pagina->valid = false;
+    pagina->physicalPage = -1;
+    tablaInvertida[ victima ] = NULL;
+
+    return victima;
+}
+
+//----------------------------------------------------------------------
+// AddrSpace::actualizarTLB
+// 	usa una entrada libre de la tlb o reemplaza la usada hace mas tiempo
+//----------------------------------------------------------------------
+
+void AddrSpace::actualizarTLB( TranslationEntry * pagina )
+{
+    int ranura = -1;
+
+    for ( int i = 0; i < TLBSize && ranura == -1; i++ ) {
+        if ( ! machine->tlb[ i ].valid ) {
+            ranura = i;
+        }
+    }
+
+    if ( ranura == -1 ) {
+        ranura = 0;
+        for ( int i = 1; i < TLBSize; i++ ) {
+            if ( machine->usoTLB[ i ] < machine->usoTLB[ ranura ] ) {
+                ranura = i;
+            }
+        }
+
+        // antes de reemplazarla, su bit dirty pasa a la tabla de paginas
+        TranslationEntry * vieja = entrada( machine->tlb[ ranura ].virtualPage );
+        vieja->dirty = vieja->dirty || machine->tlb[ ranura ].dirty;
+        vieja->use = vieja->use || machine->tlb[ ranura ].use;
+    }
+
+    machine->tlb[ ranura ].virtualPage = pagina->virtualPage;
+    machine->tlb[ ranura ].physicalPage = pagina->physicalPage;
+    machine->tlb[ ranura ].valid = true;
+    machine->tlb[ ranura ].readOnly = pagina->readOnly;
+    machine->tlb[ ranura ].use = false;
+    machine->tlb[ ranura ].dirty = pagina->dirty;
+
+    machine->contadorAccesos++;
+    machine->usoTLB[ ranura ] = machine->contadorAccesos;
+}
+
+//----------------------------------------------------------------------
+// AddrSpace::liberarPagina
+// 	cuando el proceso termina, su marco y su posicion del swap quedan libres
+//----------------------------------------------------------------------
+
+void AddrSpace::liberarPagina( TranslationEntry * pagina )
+{
+    if ( pagina->valid ) {
+        for ( int i = 0; i < TLBSize; i++ ) {
+            if ( machine->tlb[ i ].valid && machine->tlb[ i ].physicalPage == pagina->physicalPage ) {
+                machine->tlb[ i ].valid = false;
+            }
+        }
+        machine->mapaMemoria->Clear( pagina->physicalPage );
+        tablaInvertida[ pagina->physicalPage ] = NULL;
+        pagina->valid = false;
+    }
+
+    if ( pagina->posicionSwap != -1 ) {
+        mapaSwap->Clear( pagina->posicionSwap );
+        pagina->posicionSwap = -1;
+    }
+}
+#endif
